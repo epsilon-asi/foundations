@@ -23,6 +23,7 @@ function host(replies: string[] = []) {
         listAccounts: async () => [],
         listChats: async () => [],
         readChat: async ({chatId}) => ({chat: {chatId, accountId: "a", title: "t", folder: undefined, status: "idle"}, messages: []}),
+        filesChanged: async ({chatId}) => ({chat: {chatId, accountId: "a", title: "t", folder: undefined, status: "idle"}, files: []}),
         startChat: async ({accountId, folder}) => {
             asked.push(`start ${accountId} ${folder ?? ""}`);
             return {chatId: "chat-9", accountId, title: "New chat", folder, status: "idle"};

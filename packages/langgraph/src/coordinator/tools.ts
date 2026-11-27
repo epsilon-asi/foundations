@@ -26,6 +26,11 @@ export function coordinatorTools(host: CoordinatorHost) {
             description: "Reads a chat's last messages.",
             schema: z.object({chatId: z.string(), last: z.number().int().min(1).max(50).optional()}),
         }),
+        tool(async ({chatId}) => answer(await host.filesChanged({chatId})), {
+            name: "files_changed",
+            description: "Lists the files a chat's agent changed, newest first, with the lines each put in and took out. Changes made by shell commands are not listed.",
+            schema: z.object({chatId: z.string()}),
+        }),
         tool(async ({accountId, folder, model, mode}) => answer(await host.startChat({accountId, folder, model, mode})), {
             name: "start_chat",
             description: "Starts a chat on an account you may act in, in a folder (or none), and returns it. It starts in the mode that asks first; name another mode only if you were allowed it.",
@@ -72,4 +77,4 @@ function playbookTool(host: CoordinatorHost) {
 }
 
 /** The names of the coordinator's tools, in order. */
-export const COORDINATOR_TOOL_NAMES = ["list_accounts", "list_chats", "read_chat", "start_chat", "send_message", "wait_for_turn", "stop_turn", "ask_user"] as const;
+export const COORDINATOR_TOOL_NAMES = ["list_accounts", "list_chats", "read_chat", "files_changed", "start_chat", "send_message", "wait_for_turn", "stop_turn", "ask_user"] as const;

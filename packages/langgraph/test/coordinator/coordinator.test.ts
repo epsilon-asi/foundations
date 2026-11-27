@@ -28,6 +28,10 @@ function fakeHost() {
             asked.push(`readChat ${chatId}`);
             return {chat: {chatId, accountId: "claude-work", title: "A chat", folder: "/code/app", status: "idle"}, messages: [{from: "agent", text: "hello"}]};
         },
+        filesChanged: async ({chatId}) => {
+            asked.push(`filesChanged ${chatId}`);
+            return {chat: {chatId, accountId: "claude-work", title: "A chat", folder: "/code/app", status: "idle"}, files: [{path: "src/a.ts", insertions: 4, deletions: 2, reverted: false}]};
+        },
         startChat: async ({accountId, folder, mode}) => {
             asked.push(`startChat ${accountId} ${folder ?? ""}${mode === undefined ? "" : ` ${mode}`}`);
             if (accountId !== "claude-work") {
@@ -112,6 +116,7 @@ describe("the coordinator's turn", () => {
                     {name: "list_accounts", args: {}},
                     {name: "list_chats", args: {accountId: "claude-work", limit: 5}},
                     {name: "read_chat", args: {chatId: "chat-1", last: 3}},
+                    {name: "files_changed", args: {chatId: "chat-1"}},
                     {name: "send_message", args: {chatId: "chat-1", text: "go", wait: false}},
                     {name: "wait_for_turn", args: {chatId: "chat-1"}},
                     {name: "stop_turn", args: {chatId: "chat-1"}},
@@ -125,6 +130,7 @@ describe("the coordinator's turn", () => {
             "listAccounts",
             'listChats {"accountId":"claude-work","limit":5}',
             "readChat chat-1",
+            "filesChanged chat-1",
             "sendAsYou chat-1 go",
             "waitForTurn chat-1",
             "stopTurn chat-1",
@@ -132,6 +138,7 @@ describe("the coordinator's turn", () => {
         ]);
         expect(result.steps.find((step) => step.name === "send_message")?.output).toBe('{"sent":true}');
         expect(result.steps.find((step) => step.name === "ask_user")?.output).toBe('{"answer":"Yes"}');
+        expect(JSON.parse(result.steps.find((step) => step.name === "files_changed")?.output ?? "null")).toMatchObject({files: [{path: "src/a.ts", insertions: 4, deletions: 2, reverted: false}]});
         expect(coordinatorTools(host).map((one) => one.name)).toEqual([...COORDINATOR_TOOL_NAMES]);
     });
 

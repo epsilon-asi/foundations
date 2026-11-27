@@ -41,6 +41,7 @@ export {AgenticMessagingState, AgenticMessagingStateZod} from "./types/AgenticMe
 // The coordinator (Centra): its model, its tools through a host the app implements, and one turn of its chat.
 export {
     type CoordinatorAccount,
+    type CoordinatorChangedFile,
     type CoordinatorChat,
     type CoordinatorChatMessage,
     type CoordinatorHost,

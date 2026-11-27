@@ -30,6 +30,15 @@ export interface CoordinatorChatMessage {
     readonly text: string;
 }
 
+/** A file a chat's agent changed, with its lines put in and taken out; `reverted` once it was put back as it was. */
+export interface CoordinatorChangedFile {
+    /** As the app shows it: relative to the chat's folder when inside it. */
+    readonly path: string;
+    readonly insertions: number;
+    readonly deletions: number;
+    readonly reverted: boolean;
+}
+
 /** How a turn the coordinator waited for ended, with the agent's last reply. */
 export interface CoordinatorTurnEnd {
     readonly status: "completed" | "failed" | "interrupted" | "timedOut";
@@ -40,6 +49,8 @@ export interface CoordinatorHost {
     listAccounts(): Promise<readonly CoordinatorAccount[]>;
     listChats(input: {readonly accountId?: string | undefined; readonly limit?: number | undefined}): Promise<readonly CoordinatorChat[]>;
     readChat(input: {readonly chatId: string; readonly last?: number | undefined}): Promise<{readonly chat: CoordinatorChat; readonly messages: readonly CoordinatorChatMessage[]}>;
+    /** The files a chat's agent changed with its file tools, newest first. Changes made by shell commands are not among them. */
+    filesChanged(input: {readonly chatId: string}): Promise<{readonly chat: CoordinatorChat; readonly files: readonly CoordinatorChangedFile[]}>;
     /** Starts a chat in the mode that asks first, or in another mode its reach on that account allows; any other is refused. */
     startChat(input: {readonly accountId: string; readonly folder?: string | undefined; readonly model?: string | undefined; readonly mode?: string | undefined}): Promise<CoordinatorChat>;
     /** Sends a message to a chat as you: the agent cannot tell it from one you typed. */
