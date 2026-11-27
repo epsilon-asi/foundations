@@ -1,0 +1,161 @@
+import {describe, expect, it} from "vitest";
+import {z} from "zod/v4";
+import {
+    chatTurn,
+    type CheckpointStore,
+    coordinatorTools,
+    type CoordinatorHost,
+    decide,
+    definePlaybook,
+    fixTests,
+    PLAYBOOKS,
+    type PlaybookStepEvent,
+    reviewChanges,
+    ScriptedChatModel,
+    StoreCheckpointSaver,
+    waitForYou,
+} from "../../src/index.js";
+
+/** A host whose chats answer from `replies`, one per turn, recording what was asked. */
+function host(replies: string[] = []) {
+    const asked: string[] = [];
+    const value: CoordinatorHost = {
+        listAccounts: async () => [],
+        listChats: async () => [],
+        readChat: async ({chatId}) => ({chat: {chatId, accountId: "a", title: "t", folder: undefined, status: "idle"}, messages: []}),
+        startChat: async ({accountId, folder}) => {
+            asked.push(`start ${accountId} ${folder ?? ""}`);
+            return {chatId: "chat-9", accountId, title: "New chat", folder, status: "idle"};
+        },
+        sendAsYou: async ({chatId, text}) => void asked.push(`send ${chatId} ${text.split("\n")[0]}`),
+        waitForTurn: async () => ({status: "completed", reply: replies.shift() ?? "nothing"}),
+        stopTurn: async () => ({stopped: false}),
+        askYou: async () => ({answer: "?"}),
+    };
+    return {host: value, asked};
+}
+
+/** Decides as a careful model would: "yes" when the report says everything passed. */
+const judge = new ScriptedChatModel((messages) => {
+    const asked = messages.at(-1)?.text ?? "";
+    const passed = /all \d+ pass|everything passed/i.test(asked);
+    return {toolCalls: [{name: "choose", args: {choice: passed ? "yes" : "no", reason: passed ? "they pass" : "something fails"}}], usage: {input: 10, output: 2}};
+});
+
+const memoryStore = (): CheckpointStore & {saved: Map<string, string>} => {
+    const saved = new Map<string, string>();
+    return {saved, load: async (id) => saved.get(id), save: async (id, data) => void saved.set(id, data)};
+};
+
+describe("playbooks", () => {
+    it("fixes the tests until they pass, round by round, and says how many rounds it took", async () => {
+        const {host: chats, asked} = host(["2 failed: login, logout", "fixed the session file", "all 12 pass"]);
+        const steps: PlaybookStepEvent[] = [];
+        const outcome = await fixTests.start({runtime: {host: chats, model: judge, onStep: (event) => steps.push(event)}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-1", input: {chat: "chat-1"}});
+        expect(outcome).toEqual({status: "done", output: {passed: true, rounds: 2}});
+        expect(asked).toEqual(["send chat-1 Run the project's tests and report what fails, if anything.", "send chat-1 Fix what failed:", "send chat-1 Run the project's tests and report what fails, if anything."]);
+        expect(steps.filter((step) => step.status === "done").map((step) => step.title)).toEqual(["Run the tests", "Did every test pass?", "Fix what failed", "Run the tests", "Did every test pass?"]);
+        expect(steps.find((step) => step.title === "Did every test pass?" && step.status === "done")?.detail).toBe("no: something fails");
+        expect(fixTests.steps.map((step) => step.title)).toEqual(["Run the tests", "Did every test pass?", "Fix what failed", "Done, or fix again"]);
+        expect(fixTests.fields).toEqual([
+            {name: "chat", label: "The chat whose folder holds the tests", type: "string", optional: false},
+            {name: "maxRounds", label: "Rounds", type: "number", optional: true},
+        ]);
+    });
+
+    it("stops after its rounds, and says the tests still fail", async () => {
+        const {host: chats} = host(["1 failed", "tried", "1 failed", "tried again"]);
+        const outcome = await fixTests.start({runtime: {host: chats, model: judge}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-2", input: {chat: "chat-1", maxRounds: 2}});
+        expect(outcome).toEqual({status: "done", output: {passed: false, rounds: 2}});
+    });
+
+    it("reviews the changes in a folder, in a chat it starts there", async () => {
+        const {host: chats, asked} = host(["Risks: none. Tests: add one for the parser."]);
+        const outcome = await reviewChanges.start({runtime: {host: chats, model: judge}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-3", input: {account: "claude-work", folder: "/code/app"}});
+        expect(outcome).toEqual({status: "done", output: {review: "Risks: none. Tests: add one for the parser.", chat: "chat-9"}});
+        expect(asked[0]).toBe("start claude-work /code/app");
+        expect(PLAYBOOKS.map((playbook) => playbook.id)).toEqual(["fix-tests", "review-changes"]);
+    });
+
+    it("waits for your answer, and goes on with it from its checkpoints after a restart, without doing again what it did", async () => {
+        const store = memoryStore();
+        const asking = definePlaybook({id: "ask", title: "Ask", description: "Asks, then acts.", input: z.object({chat: z.string()}), output: z.object({said: z.string()})})
+            .step("look", chatTurn({title: "Look", chat: (s) => s.in.chat, prompt: () => "Look around."}))
+            .step("ask", waitForYou({title: "Ask you", question: (s) => `It says "${s.state.look.reply}". Go on?`, options: ["Yes", "No"]}))
+            .step("act", chatTurn({title: "Act", chat: (s) => s.in.chat, prompt: (s) => `You said ${s.state.ask.answer}.`}))
+            .end("done", (s) => ({said: s.state.act.reply}));
+        const first = host(["all quiet"]);
+        expect(await asking.start({runtime: {host: first.host, model: judge}, saver: new StoreCheckpointSaver(store), threadId: "run-4", input: {chat: "c"}})).toEqual({status: "waiting", question: 'It says "all quiet". Go on?', options: ["Yes", "No"]});
+        expect(store.saved.has("run-4")).toBe(true);
+
+        // A new process: a fresh saver reads the run back.
+        const second = host(["done it"]);
+        expect(await asking.resume({runtime: {host: second.host, model: judge}, saver: new StoreCheckpointSaver(store), threadId: "run-4", answer: "Yes"})).toEqual({status: "done", output: {said: "done it"}});
+        expect(second.asked).toEqual(["send c You said Yes."]);
+    });
+
+    it("refuses a playbook that is not whole", () => {
+        const base = () => definePlaybook({id: "x", title: "X", description: "", input: z.object({}), output: z.object({})});
+        expect(() => base().end("done", () => ({}))).toThrow('The playbook "x" has no steps.');
+        const step = chatTurn<{}, {}>({title: "T", chat: "c", prompt: "p"});
+        expect(() => base().step("a", step).step("a", step)).toThrow('The playbook "x" already has a step "a".');
+        expect(() => base().step("a", decide("Q?", {yes: "y"}, {context: () => ""})).branch("a", {yes: "nowhere"}).end("done", () => ({}))).toThrow('sends "a" to "nowhere"');
+    });
+
+    it("fails a step when the model chooses nothing it was offered, and a chat turn that failed", async () => {
+        const vague = new ScriptedChatModel([{text: "maybe"}]);
+        const playbook = definePlaybook({id: "d", title: "D", description: "", input: z.object({}), output: z.object({c: z.string()})})
+            .step("pick", decide("Pick?", {left: "Left", right: "Right"}, {context: () => "either"}))
+            .end("done", (s) => ({c: s.state.pick.choice}));
+        await expect(playbook.start({runtime: {host: host().host, model: vague}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-5", input: {}})).rejects.toThrow("The model did not choose one of: left, right.");
+
+        const failing = {...host().host, waitForTurn: async () => ({status: "failed" as const, reply: ""})};
+        await expect(fixTests.start({runtime: {host: failing, model: judge}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-6", input: {chat: "c"}})).rejects.toThrow("The chat's turn failed.");
+    });
+
+    it("reads a choice from the model's words when it gives no tool call, and refuses one that leads nowhere", async () => {
+        const plain = {invoke: async () => ({text: "I would say right."})};
+        const playbook = definePlaybook({id: "w", title: "W", description: "", input: z.object({}), output: z.object({c: z.string()})})
+            .step("pick", decide("Pick?", {left: "Left", right: "Right"}, {context: () => "either"}))
+            .end("done", (s) => ({c: `${s.state.pick.choice}/${s.state.pick.reason}`}));
+        expect(await playbook.start({runtime: {host: host().host, model: plain as never}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-7", input: {}})).toEqual({status: "done", output: {c: "right/"}});
+
+        const astray = definePlaybook({id: "a", title: "A", description: "", input: z.object({}), output: z.object({})})
+            .step("pick", decide("Pick?", {left: "Left", right: "Right"}, {context: () => ""}))
+            .branch("pick", {left: "done"})
+            .end("done", () => ({}));
+        const always = new ScriptedChatModel(() => ({toolCalls: [{name: "choose", args: {choice: "right", reason: "why not"}}]}));
+        await expect(astray.start({runtime: {host: host().host, model: always}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-8", input: {}})).rejects.toThrow('The step "pick" chose "right", which leads nowhere.');
+    });
+
+    it("keeps each run's checkpoints apart in one saver, and a run with none saved starts afresh", async () => {
+        const store = memoryStore();
+        const saver = new StoreCheckpointSaver(store);
+        await saver.hydrate("never-saved");
+        await fixTests.start({runtime: {host: host(["all 3 pass"]).host, model: judge}, saver, threadId: "run-a", input: {chat: "a"}});
+        await fixTests.start({runtime: {host: host(["all 4 pass"]).host, model: judge}, saver, threadId: "run-b", input: {chat: "b"}});
+        expect(JSON.parse(store.saved.get("run-a") ?? "{}").writes).not.toEqual({});
+        for (const key of Object.keys(JSON.parse(store.saved.get("run-a") ?? "{}").writes)) expect(JSON.parse(key)[0]).toBe("run-a");
+    });
+
+    it("is offered to the coordinator as a tool where its host can run playbooks", () => {
+        const plain = host().host;
+        expect(coordinatorTools(plain).map((one) => one.name)).not.toContain("run_playbook");
+        const tools = coordinatorTools({...plain, runPlaybook: async () => ({status: "done"})});
+        const runner = tools.find((one) => one.name === "run_playbook");
+        expect(runner?.description).toContain("fix-tests (Fix the tests until they pass)");
+        expect(runner?.description).toContain("review-changes");
+    });
+
+    it("answers in JSON, null when the host returns nothing", async () => {
+        const tools = coordinatorTools({...host().host, runPlaybook: async () => undefined});
+        expect(await tools.find((one) => one.name === "run_playbook")?.invoke({id: "fix-tests", input: {chat: "c"}})).toBe("null");
+    });
+
+    it("asks with no choices when it is given none", async () => {
+        const open = definePlaybook({id: "o", title: "O", description: "", input: z.object({}), output: z.object({a: z.string()})})
+            .step("ask", waitForYou({title: "Ask", question: "What next?"}))
+            .end("done", (s) => ({a: s.state.ask.answer}));
+        expect(await open.start({runtime: {host: host().host, model: judge}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-9", input: {}})).toEqual({status: "waiting", question: "What next?", options: []});
+    });
+});
