@@ -45,6 +45,22 @@ export interface CoordinatorTurnEnd {
     readonly reply: string;
 }
 
+/** A copy of a folder's repository, made for one agent of a playbook run (Centra 2.9), in that account's own work folder. */
+export interface CoordinatorCopy {
+    readonly worktreeId: string;
+    /** Where the agent's chat works: the folder's place inside the copy. */
+    readonly folder: string;
+    /** The account and model, as the comparison names it. Unique within the run. */
+    readonly label: string;
+}
+
+/** The size of the change an agent made in its copy, as the app measured it. */
+export interface CoordinatorCopyChange {
+    readonly files: number;
+    readonly insertions: number;
+    readonly deletions: number;
+}
+
 export interface CoordinatorHost {
     listAccounts(): Promise<readonly CoordinatorAccount[]>;
     listChats(input: {readonly accountId?: string | undefined; readonly limit?: number | undefined}): Promise<readonly CoordinatorChat[]>;
@@ -62,4 +78,19 @@ export interface CoordinatorHost {
     askYou(input: {readonly question: string; readonly options?: readonly string[] | undefined}): Promise<{readonly answer: string}>;
     /** Runs a playbook as a run of its own, which you can follow and answer in the app; resolves with how it ended. */
     runPlaybook?(input: {readonly id: string; readonly input: Record<string, unknown>}): Promise<unknown>;
+    /** For a playbook run: copies the folder's repository for one agent, in that account's own work folder, if the folder's rule allows the account. */
+    makeWorktree?(input: {readonly accountId: string; readonly folder: string; readonly task: string; readonly model?: string | undefined}): Promise<CoordinatorCopy>;
+    /** Records what an agent did in its copy; resolves with the size of its change. */
+    recordResult?(input: {
+        readonly worktreeId: string;
+        readonly chatId?: string | undefined;
+        readonly failed?: boolean | undefined;
+        readonly tests?: {readonly passed: number; readonly total: number} | null | undefined;
+        readonly notes?: string | undefined;
+        readonly seconds?: number | undefined;
+    }): Promise<CoordinatorCopyChange>;
+    /** The copy the coordinator would keep, and why. */
+    recommend?(input: {readonly worktreeId: string; readonly reason: string}): Promise<void>;
+    /** Brings in the copy you chose and removes the others. Refused unless `choice` is your own answer to the run's question. */
+    keepWorktree?(input: {readonly choice: string}): Promise<{readonly kept: string | null}>;
 }

@@ -44,6 +44,8 @@ export {
     type CoordinatorChangedFile,
     type CoordinatorChat,
     type CoordinatorChatMessage,
+    type CoordinatorCopy,
+    type CoordinatorCopyChange,
     type CoordinatorHost,
     type CoordinatorTurnEnd,
 } from "./coordinator/host.js";
@@ -63,11 +65,19 @@ export {
 export {StoreCheckpointSaver, type CheckpointStore} from "./playbooks/checkpoint.js";
 export {
     chatTurn,
+    compareResults,
     decide,
     definePlaybook,
+    describeAgent,
+    fanOut,
+    KEEP_NONE,
+    keepCopy,
     PlaybookBuilder,
     startChat,
+    testsIn,
+    TESTS_PROMPT,
     waitForYou,
+    type FanOutAgent,
     type ChatTurnResult,
     type Playbook,
     type PlaybookNode,
@@ -78,4 +88,4 @@ export {
     type PlaybookStepInfo,
     type StepView,
 } from "./playbooks/framework.js";
-export {fixTests, PLAYBOOKS, reviewChanges} from "./playbooks/library.js";
+export {fixTests, PLAYBOOKS, reviewChanges, severalAgents} from "./playbooks/library.js";

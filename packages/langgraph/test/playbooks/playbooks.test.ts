@@ -10,8 +10,11 @@ import {
     fixTests,
     PLAYBOOKS,
     type PlaybookStepEvent,
+    KEEP_NONE,
     reviewChanges,
     ScriptedChatModel,
+    severalAgents,
+    testsIn,
     StoreCheckpointSaver,
     waitForYou,
 } from "../../src/index.js";
@@ -75,7 +78,7 @@ describe("playbooks", () => {
         const outcome = await reviewChanges.start({runtime: {host: chats, model: judge}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-3", input: {account: "claude-work", folder: "/code/app"}});
         expect(outcome).toEqual({status: "done", output: {review: "Risks: none. Tests: add one for the parser.", chat: "chat-9"}});
         expect(asked[0]).toBe("start claude-work /code/app");
-        expect(PLAYBOOKS.map((playbook) => playbook.id)).toEqual(["fix-tests", "review-changes"]);
+        expect(PLAYBOOKS.map((playbook) => playbook.id)).toEqual(["fix-tests", "review-changes", "several-agents"]);
     });
 
     it("waits for your answer, and goes on with it from its checkpoints after a restart, without doing again what it did", async () => {
@@ -158,5 +161,85 @@ describe("playbooks", () => {
             .step("ask", waitForYou({title: "Ask", question: "What next?"}))
             .end("done", (s) => ({a: s.state.ask.answer}));
         expect(await open.start({runtime: {host: host().host, model: judge}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-9", input: {}})).toEqual({status: "waiting", question: "What next?", options: []});
+    });
+
+    describe("the same task on several agents", () => {
+        /** A host that copies folders: each account's agent answers from its own replies, and you answer the run. */
+        function copying(replies: Record<string, string[]>, refused: string[] = []) {
+            const base = host();
+            const kept: string[] = [];
+            const recommended: string[] = [];
+            const chatsOf = new Map<string, string>();
+            const value: CoordinatorHost = {
+                ...base.host,
+                startChat: async ({accountId, folder}) => {
+                    const chatId = `chat-${accountId}`;
+                    chatsOf.set(chatId, accountId);
+                    base.asked.push(`start ${accountId} ${folder ?? ""}`);
+                    return {chatId, accountId, title: "New chat", folder, status: "idle"};
+                },
+                waitForTurn: async ({chatId}) => {
+                    const next = replies[chatsOf.get(chatId) ?? ""]?.shift();
+                    return next === undefined ? {status: "failed", reply: ""} : {status: "completed", reply: next};
+                },
+                makeWorktree: async ({accountId, folder}) => {
+                    if (refused.includes(accountId)) throw new Error(`This folder's rule leaves "${accountId}" out.`);
+                    base.asked.push(`copy ${accountId} ${folder}`);
+                    return {worktreeId: `wt-${accountId}`, folder: `/work/${accountId}/worktrees/copy`, label: `${accountId} · model`};
+                },
+                recordResult: async ({worktreeId, failed}) => (failed === true ? {files: 0, insertions: 0, deletions: 0} : worktreeId === "wt-a" ? {files: 2, insertions: 18, deletions: 4} : {files: 4, insertions: 63, deletions: 9}),
+                recommend: async ({worktreeId, reason}) => void recommended.push(`${worktreeId}: ${reason}`),
+                keepWorktree: async ({choice}) => {
+                    kept.push(choice);
+                    return {kept: choice === KEEP_NONE ? null : choice.replace(/^Keep /, "")};
+                },
+            };
+            return {host: value, asked: base.asked, kept, recommended};
+        }
+        const compareModel = new ScriptedChatModel((messages) => {
+            const asked = messages.at(-1)?.text ?? "";
+            const best = /^(wt-\w+): .*?Tests: (\d+) of \2 pass/m.exec(asked)?.[1] ?? "wt-a";
+            return {toolCalls: [{name: "choose", args: {choice: best, reason: "every test passes"}}], usage: {input: 10, output: 2}};
+        });
+
+        it("reads how many tests passed from an agent's reply", () => {
+            expect(testsIn("All good.\nTests: 14 of 14 pass")).toEqual({passed: 14, total: 14});
+            expect(testsIn("13 of 14 tests pass; one is flaky")).toEqual({passed: 13, total: 14});
+            expect(testsIn("I could not run them.")).toBeNull();
+        });
+
+        it("copies the folder for each account first, runs every agent in its own copy, compares, and keeps the one you choose", async () => {
+            const run = copying({a: ["Made the session file per test.", "Tests: 14 of 14 pass"], b: ["Added a library for temporary folders.", "Tests: 13 of 14 pass"]});
+            const store = memoryStore();
+            const waiting = await severalAgents.start({runtime: {host: run.host, model: compareModel}, saver: new StoreCheckpointSaver(store), threadId: "run-f", input: {folder: "/code/app", task: "Give each test its own session file", accounts: "a, b"}});
+            expect(waiting).toEqual({
+                status: "waiting",
+                question: "Which copy do you keep? a · model is recommended: every test passes. Keeping one brings its changes into /code/app and removes the other copies.",
+                options: ["Keep a · model", "Keep b · model", KEEP_NONE],
+            });
+            // Every copy before any agent started.
+            expect(run.asked.slice(0, 2)).toEqual(["copy a /code/app", "copy b /code/app"]);
+            expect(run.asked).toContain("start a /work/a/worktrees/copy");
+            expect(run.recommended).toEqual(["wt-a: every test passes"]);
+            const done = await severalAgents.resume({runtime: {host: run.host, model: compareModel}, saver: new StoreCheckpointSaver(store), threadId: "run-f", answer: "Keep a · model"});
+            expect(done).toEqual({status: "done", output: {kept: "a · model", recommended: "a · model", agents: 2}});
+            expect(run.kept).toEqual(["Keep a · model"]);
+        });
+
+        it("stops before any agent starts when an account is refused its copy, and goes on without an agent that does not finish", async () => {
+            const refused = copying({a: ["done", "Tests: 1 of 1 pass"], b: ["done", "Tests: 1 of 1 pass"]}, ["b"]);
+            await expect(severalAgents.start({runtime: {host: refused.host, model: compareModel}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-g", input: {folder: "/code/app", task: "t", accounts: "a,b"}})).rejects.toThrow(/leaves "b" out/);
+            expect(refused.asked.some((line) => line.startsWith("start"))).toBe(false);
+
+            const halfway = copying({a: ["Did it.", "Tests: 3 of 3 pass"], b: []});
+            const waiting = await severalAgents.start({runtime: {host: halfway.host, model: compareModel}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-h", input: {folder: "/code/app", task: "t", accounts: "a,b"}});
+            expect(waiting).toMatchObject({status: "waiting", options: ["Keep a · model", KEEP_NONE]});
+            expect(halfway.recommended).toEqual(["wt-a: the only one that finished"]);
+        });
+
+        it("needs at least two accounts", async () => {
+            const run = copying({});
+            await expect(severalAgents.start({runtime: {host: run.host, model: compareModel}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-i", input: {folder: "/code/app", task: "t", accounts: "a"}})).rejects.toThrow(/at least two accounts/);
+        });
     });
 });

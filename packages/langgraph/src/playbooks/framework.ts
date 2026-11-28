@@ -308,10 +308,164 @@ export function decide<In, S, K extends string>(question: string, options: Reado
 }
 
 /** Pauses the run and asks you; it goes on with your answer, even after a restart. */
-export function waitForYou<In, S>(spec: {readonly title: string; readonly question: Pick<In, S, string>; readonly options?: readonly string[]}): PlaybookNode<In, S, {readonly answer: string}> {
+export function waitForYou<In, S>(spec: {readonly title: string; readonly question: Pick<In, S, string>; readonly options?: Pick<In, S, readonly string[]>}): PlaybookNode<In, S, {readonly answer: string}> {
     return {
         title: spec.title,
-        run: async (view) => ({answer: String(interrupt({question: pick(spec.question, view), options: [...(spec.options ?? [])]}))}),
+        run: async (view) => ({answer: String(interrupt({question: pick(spec.question, view), options: [...(spec.options === undefined ? [] : pick(spec.options, view))]}))}),
         describe: (result) => result.answer,
+    };
+}
+
+// --- one task on several agents (Centra 2.9) -------------------------------------------------------------------------
+
+/** One agent's part in a fan-out: its copy, its chat, and how it went. */
+export interface FanOutAgent {
+    readonly worktreeId: string;
+    readonly label: string;
+    readonly accountId: string;
+    readonly chatId: string;
+    readonly finished: boolean;
+    readonly tests: {readonly passed: number; readonly total: number} | null;
+    readonly files: number;
+    readonly insertions: number;
+    readonly deletions: number;
+    readonly seconds: number;
+    /** What the agent said it did, or why it did not finish. */
+    readonly notes: string;
+}
+
+/** What each agent is asked once it has done the task, so its tests can be compared. */
+export const TESTS_PROMPT = "Run the project's tests now, changing nothing. End your reply with one line exactly like this: Tests: 12 of 12 pass";
+
+/** The answer that keeps no copy. */
+export const KEEP_NONE = "Keep none";
+
+/** "Tests: 12 of 14 pass", or "13 of 14 tests pass", in an agent's reply; null when it says neither. */
+export function testsIn(reply: string): {readonly passed: number; readonly total: number} | null {
+    const found = /tests?:\s*(\d+)\s*(?:of|\/)\s*(\d+)/i.exec(reply) ?? /(\d+)\s*(?:of|\/)\s*(\d+)\s+(?:tests?\s+)?pass/i.exec(reply);
+    if (found === null) {
+        return null;
+    }
+    const passed = Number(found[1]);
+    const total = Number(found[2]);
+    return total >= passed ? {passed, total} : null;
+}
+
+const firstParagraph = (text: string, length = 280): string => {
+    const paragraph = (text.trim().split(/\n\s*\n/)[0] ?? "").replace(/\s+/g, " ");
+    return paragraph.length > length ? `${paragraph.slice(0, length - 1)}…` : paragraph;
+};
+
+/**
+ * The same task on several accounts (your answer 3): a copy of the folder for each, made before any agent starts, so an
+ * account the app refuses stops the run first; then each agent in its own chat in its copy, all at once: the task, then
+ * its tests. What each did is recorded with its copy. An agent that does not finish is recorded as such; the others go on.
+ */
+export function fanOut<In, S>(spec: {
+    readonly title: string;
+    readonly folder: Pick<In, S, string>;
+    readonly task: Pick<In, S, string>;
+    readonly accounts: Pick<In, S, readonly string[]>;
+    readonly testsPrompt?: string;
+    readonly timeoutSeconds?: number;
+}): PlaybookNode<In, S, {readonly agents: readonly FanOutAgent[]}> {
+    return {
+        title: spec.title,
+        run: async (view, {host}) => {
+            const {makeWorktree, recordResult} = host;
+            if (makeWorktree === undefined || recordResult === undefined) {
+                throw new Error("This app cannot copy a folder for several agents.");
+            }
+            const accounts = [...new Set(pick(spec.accounts, view))];
+            if (accounts.length < 2) {
+                throw new Error("Give at least two accounts.");
+            }
+            const folder = pick(spec.folder, view);
+            const task = pick(spec.task, view);
+            const copies: Array<{accountId: string; copy: Awaited<ReturnType<typeof makeWorktree>>}> = [];
+            for (const accountId of accounts) {
+                copies.push({accountId, copy: await makeWorktree.call(host, {accountId, folder, task})});
+            }
+            const agents = await Promise.all(
+                copies.map(async ({accountId, copy}): Promise<FanOutAgent> => {
+                    const started = Date.now();
+                    const seconds = (): number => Math.round((Date.now() - started) / 1000);
+                    let chatId = "";
+                    try {
+                        chatId = (await host.startChat({accountId, folder: copy.folder})).chatId;
+                        await host.sendAsYou({chatId, text: task});
+                        const done = await host.waitForTurn({chatId, timeoutSeconds: spec.timeoutSeconds});
+                        if (done.status !== "completed") {
+                            throw new Error(done.status === "timedOut" ? "Its turn ran out of time." : done.status === "failed" ? "Its turn failed." : "Its turn was stopped.");
+                        }
+                        await host.sendAsYou({chatId, text: spec.testsPrompt ?? TESTS_PROMPT});
+                        const tested = await host.waitForTurn({chatId, timeoutSeconds: spec.timeoutSeconds});
+                        const tests = testsIn(tested.reply);
+                        const notes = firstParagraph(done.reply);
+                        const change = await recordResult.call(host, {worktreeId: copy.worktreeId, chatId, tests, notes, seconds: seconds()});
+                        return {worktreeId: copy.worktreeId, label: copy.label, accountId, chatId, finished: true, tests, ...change, seconds: seconds(), notes};
+                    } catch (error) {
+                        const notes = error instanceof Error ? error.message : String(error);
+                        const change = await recordResult
+                            .call(host, {worktreeId: copy.worktreeId, ...(chatId === "" ? {} : {chatId}), failed: true, notes, seconds: seconds()})
+                            .catch(() => ({files: 0, insertions: 0, deletions: 0}));
+                        return {worktreeId: copy.worktreeId, label: copy.label, accountId, chatId, finished: false, tests: null, ...change, seconds: seconds(), notes};
+                    }
+                }),
+            );
+            return {agents};
+        },
+        describe: (result) => `${result.agents.filter((agent) => agent.finished).length} of ${result.agents.length} finished`,
+    };
+}
+
+/** How the comparison reads one agent's result. */
+export function describeAgent(agent: FanOutAgent): string {
+    const tests = agent.tests === null ? "Tests: not reported" : `Tests: ${agent.tests.passed} of ${agent.tests.total} pass`;
+    return `${agent.worktreeId}: ${agent.label}. ${tests}. Change: ${agent.files} files, +${agent.insertions} -${agent.deletions}. Time: ${Math.max(1, Math.round(agent.seconds / 60))} min. Notes: ${agent.notes}`;
+}
+
+/** The coordinator's model picks the result it would keep, and says why; the app is told, for the comparison. */
+export function compareResults<In, S>(spec: {readonly title: string; readonly agents: (view: StepView<In, S>) => readonly FanOutAgent[]}): PlaybookNode<In, S, {readonly choice: string; readonly label: string; readonly reason: string}> {
+    return {
+        title: spec.title,
+        run: async (view, runtime) => {
+            const finished = spec.agents(view).filter((agent) => agent.finished);
+            const first = finished[0];
+            if (first === undefined) {
+                throw new Error("No agent finished, so there is nothing to compare.");
+            }
+            let choice = first.worktreeId;
+            let reason = "the only one that finished";
+            if (finished.length > 1) {
+                const options = Object.fromEntries(finished.map((agent) => [agent.worktreeId, agent.label])) as Record<string, string>;
+                const decided = await decide<In, S, string>("Which result is best to keep?", options, {
+                    context: () =>
+                        [
+                            "Prefer every test passing, then the smallest change that does the task, then the shortest time. A new dependency, or rewriting what the task did not ask for, counts against.",
+                            ...finished.map(describeAgent),
+                        ].join("\n"),
+                }).run(view, runtime);
+                choice = decided.choice;
+                reason = decided.reason;
+            }
+            await runtime.host.recommend?.({worktreeId: choice, reason});
+            return {choice, label: finished.find((agent) => agent.worktreeId === choice)?.label ?? choice, reason};
+        },
+        describe: (result) => `${result.label}${result.reason === "" ? "" : `: ${result.reason}`}`,
+    };
+}
+
+/** Brings in the copy you chose, by your answer, and removes the others; with "Keep none", removes them all. */
+export function keepCopy<In, S>(spec: {readonly title: string; readonly choice: Pick<In, S, string>}): PlaybookNode<In, S, {readonly kept: string | null}> {
+    return {
+        title: spec.title,
+        run: async (view, {host}) => {
+            if (host.keepWorktree === undefined) {
+                throw new Error("This app cannot keep a copy.");
+            }
+            return host.keepWorktree({choice: pick(spec.choice, view)});
+        },
+        describe: (result) => (result.kept === null ? "None kept; every copy removed" : `Kept ${result.kept}; the other copies removed`),
     };
 }

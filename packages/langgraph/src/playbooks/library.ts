@@ -1,5 +1,5 @@
 import {z} from "zod/v4";
-import {chatTurn, decide, definePlaybook, type Playbook, startChat} from "./framework.js";
+import {chatTurn, compareResults, decide, definePlaybook, fanOut, KEEP_NONE, keepCopy, type Playbook, startChat, waitForYou} from "./framework.js";
 
 /** "Fix the tests until they pass" (decision 383): the tests in the chat's own folder, fixed and run again, up to a number of rounds. */
 export const fixTests = definePlaybook({
@@ -39,5 +39,45 @@ export const reviewChanges = definePlaybook({
     )
     .end("done", (s) => ({review: s.state.review.reply, chat: s.state.open.chatId}));
 
+/**
+ * "Same task, several agents" (your answer 3; Centra 2.9): one task on several accounts, each in its own copy of the
+ * folder; the results compared, with the one the coordinator would keep; and the one you keep brought in.
+ */
+export const severalAgents = definePlaybook({
+    id: "several-agents",
+    title: "Same task, several agents",
+    description: "Runs one task on several accounts, each in its own copy of the folder, compares what each did, and brings in the one you keep.",
+    input: z.object({
+        folder: z.string().min(1).describe("Folder"),
+        task: z.string().min(1).describe("Task"),
+        accounts: z.string().min(1).describe("Accounts"),
+    }),
+    output: z.object({kept: z.string().nullable(), recommended: z.string(), agents: z.number()}),
+})
+    .step(
+        "agents",
+        fanOut({
+            title: "Each agent works in its own copy",
+            folder: (s) => s.in.folder,
+            task: (s) => s.in.task,
+            accounts: (s) =>
+                s.in.accounts
+                    .split(",")
+                    .map((one) => one.trim())
+                    .filter((one) => one !== ""),
+        }),
+    )
+    .step("compare", compareResults({title: "Compare the results", agents: (s) => s.state.agents.agents}))
+    .step(
+        "choose",
+        waitForYou({
+            title: "Keep one",
+            question: (s) => `Which copy do you keep? ${s.state.compare.label} is recommended: ${s.state.compare.reason}. Keeping one brings its changes into ${s.in.folder} and removes the other copies.`,
+            options: (s) => [...s.state.agents.agents.filter((agent) => agent.finished).map((agent) => `Keep ${agent.label}`), KEEP_NONE],
+        }),
+    )
+    .step("keep", keepCopy({title: "Bring in the one kept", choice: (s) => s.state.choose.answer}))
+    .end("done", (s) => ({kept: s.state.keep.kept, recommended: s.state.compare.label, agents: s.state.agents.agents.length}));
+
 /** Every playbook, as the app lists them and offers them to the coordinator. One file each would be added here. */
-export const PLAYBOOKS: readonly Playbook<any, any>[] = [fixTests, reviewChanges];
+export const PLAYBOOKS: readonly Playbook<any, any>[] = [fixTests, reviewChanges, severalAgents];
