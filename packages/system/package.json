@@ -1,6 +1,6 @@
 {
   "name": "@epsilon-asi/system",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "description": "",
   "mainDir": "./",
   "scripts": {
@@ -34,7 +34,9 @@
     "maxWorkers": 1,
     "preset": "ts-jest",
     "testEnvironment": "node",
-    "modulePathIgnorePatterns": ["<rootDir>/build/"],
+    "modulePathIgnorePatterns": [
+      "<rootDir>/build/"
+    ],
     "testMatch": [
       "**/**/*.test.ts"
     ],
