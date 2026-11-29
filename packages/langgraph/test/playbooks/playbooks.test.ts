@@ -163,6 +163,31 @@ describe("playbooks", () => {
         expect(await open.start({runtime: {host: host().host, model: judge}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-9", input: {}})).toEqual({status: "waiting", question: "What next?", options: []});
     });
 
+    it("says what each step did, shortening a long reply, and why a stopped turn failed its step", async () => {
+        const long = "The session file is now made for each test, and every test removes its own when it ends.";
+        const steps: PlaybookStepEvent[] = [];
+        const look = definePlaybook({id: "l", title: "L", description: "", input: z.object({}), output: z.object({r: z.string()})})
+            .step("look", chatTurn({title: "Look", chat: "c", prompt: "Look."}))
+            .end("done", (s) => ({r: s.state.look.reply}));
+        await look.start({runtime: {host: host([long]).host, model: judge, onStep: (event) => steps.push(event)}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-j", input: {}});
+        expect(steps.at(-1)).toEqual({step: "look", title: "Look", status: "done", detail: `${long.slice(0, 59)}…`});
+
+        const failed: PlaybookStepEvent[] = [];
+        const stopped = {...host().host, waitForTurn: async () => ({status: "interrupted" as const, reply: ""})};
+        await expect(look.start({runtime: {host: stopped, model: judge, onStep: (event) => failed.push(event)}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-k", input: {}})).rejects.toThrow("The chat's turn was stopped.");
+        expect(failed.at(-1)).toEqual({step: "look", title: "Look", status: "failed", detail: "The chat's turn was stopped."});
+    });
+
+    it("says a choice without a reason as the choice alone", async () => {
+        const plain = {invoke: async () => ({text: "Right, I think."})};
+        const steps: PlaybookStepEvent[] = [];
+        const playbook = definePlaybook({id: "r", title: "R", description: "", input: z.object({}), output: z.object({c: z.string()})})
+            .step("pick", decide("Pick?", {left: "Left", right: "Right"}, {context: () => "either"}))
+            .end("done", (s) => ({c: s.state.pick.choice}));
+        await playbook.start({runtime: {host: host().host, model: plain as never, onStep: (event) => steps.push(event)}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-l", input: {}});
+        expect(steps.at(-1)).toMatchObject({step: "pick", status: "done", detail: "right"});
+    });
+
     describe("the same task on several agents", () => {
         /** A host that copies folders: each account's agent answers from its own replies, and you answer the run. */
         function copying(replies: Record<string, string[]>, refused: string[] = []) {
@@ -206,6 +231,8 @@ describe("playbooks", () => {
             expect(testsIn("All good.\nTests: 14 of 14 pass")).toEqual({passed: 14, total: 14});
             expect(testsIn("13 of 14 tests pass; one is flaky")).toEqual({passed: 13, total: 14});
             expect(testsIn("I could not run them.")).toBeNull();
+            // More passing than there are is not a count to trust.
+            expect(testsIn("Tests: 5 of 3 pass")).toBeNull();
         });
 
         it("copies the folder for each account first, runs every agent in its own copy, compares, and keeps the one you choose", async () => {
@@ -240,6 +267,64 @@ describe("playbooks", () => {
         it("needs at least two accounts", async () => {
             const run = copying({});
             await expect(severalAgents.start({runtime: {host: run.host, model: compareModel}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-i", input: {folder: "/code/app", task: "t", accounts: "a"}})).rejects.toThrow(/at least two accounts/);
+        });
+
+        it("says so when the app cannot copy a folder, or cannot keep a copy", async () => {
+            await expect(severalAgents.start({runtime: {host: host().host, model: compareModel}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-m", input: {folder: "/code/app", task: "t", accounts: "a,b"}})).rejects.toThrow("This app cannot copy a folder for several agents.");
+
+            const run = copying({a: ["Did it.", "Tests: 2 of 2 pass"], b: ["Did it too.", "Tests: 1 of 2 pass"]});
+            const noKeep: CoordinatorHost = {...run.host};
+            delete (noKeep as {keepWorktree?: unknown}).keepWorktree;
+            const store = memoryStore();
+            await severalAgents.start({runtime: {host: noKeep, model: compareModel}, saver: new StoreCheckpointSaver(store), threadId: "run-n", input: {folder: "/code/app", task: "t", accounts: "a,b"}});
+            await expect(severalAgents.resume({runtime: {host: noKeep, model: compareModel}, saver: new StoreCheckpointSaver(store), threadId: "run-n", answer: "Keep a · model"})).rejects.toThrow("This app cannot keep a copy.");
+        });
+
+        it("records why each agent did not finish, and stops when none did", async () => {
+            const run = copying({});
+            const notes: string[] = [];
+            const turns: Record<string, "timedOut" | "interrupted"> = {"chat-a": "timedOut", "chat-b": "interrupted"};
+            const failing: CoordinatorHost = {
+                ...run.host,
+                startChat: async (input) => (input.accountId === "c" ? Promise.reject("no room for another chat") : run.host.startChat(input)),
+                waitForTurn: async ({chatId}) => ({status: turns[chatId] ?? "failed", reply: ""}),
+                recordResult: async (input) => {
+                    notes.push(`${input.worktreeId} ${input.chatId ?? "-"} ${input.notes}`);
+                    return {files: 0, insertions: 0, deletions: 0};
+                },
+            };
+            await expect(severalAgents.start({runtime: {host: failing, model: compareModel}, saver: new StoreCheckpointSaver(memoryStore()), threadId: "run-o", input: {folder: "/code/app", task: "t", accounts: "a,b,c"}})).rejects.toThrow("No agent finished, so there is nothing to compare.");
+            expect(notes.sort()).toEqual(["wt-a chat-a Its turn ran out of time.", "wt-b chat-b Its turn was stopped.", "wt-c - no room for another chat"]);
+        });
+
+        it("compares an agent that did not report its tests, keeps only the first paragraph of its notes, and says when none is kept", async () => {
+            const long = `${"Rewrote the session handling so that each test gets a file of its own. ".repeat(5)}\n\nMore detail follows.`;
+            const run = copying({a: [long, "I could not run them."], b: ["Small change.", "Tests: 2 of 2 pass"]});
+            const notes: Record<string, string> = {};
+            const recording: CoordinatorHost = {
+                ...run.host,
+                recordResult: async (input) => {
+                    notes[input.worktreeId] = input.notes ?? "";
+                    return {files: 1, insertions: 1, deletions: 0};
+                },
+            };
+            const asked: string[] = [];
+            const comparing = new ScriptedChatModel((messages) => {
+                asked.push(messages.at(-1)?.text ?? "");
+                return {toolCalls: [{name: "choose", args: {choice: "wt-b", reason: "its tests pass"}}], usage: {input: 10, output: 2}};
+            });
+            const steps: PlaybookStepEvent[] = [];
+            const store = memoryStore();
+            const runtime = {host: recording, model: comparing, onStep: (event: PlaybookStepEvent) => steps.push(event)};
+            await severalAgents.start({runtime, saver: new StoreCheckpointSaver(store), threadId: "run-p", input: {folder: "/code/app", task: "t", accounts: "a,b"}});
+            const first = long.split("\n\n")[0]!.trim().replace(/\s+/g, " ");
+            expect(notes["wt-a"]).toBe(`${first.slice(0, 279)}…`);
+            expect(asked.at(-1)).toContain("wt-a: a · model. Tests: not reported.");
+            expect(steps.some((step) => step.status === "done" && step.detail === "b · model: its tests pass")).toBe(true);
+
+            const done = await severalAgents.resume({runtime, saver: new StoreCheckpointSaver(store), threadId: "run-p", answer: KEEP_NONE});
+            expect(done).toMatchObject({status: "done", output: {kept: null}});
+            expect(steps.some((step) => step.status === "done" && step.detail === "None kept; every copy removed")).toBe(true);
         });
     });
 });
