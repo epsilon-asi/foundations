@@ -1,10 +1,14 @@
 import {ToolMessage} from "@langchain/core/messages";
 import {afterEach, describe, expect, it} from "vitest";
 import {
+    ANTHROPIC_ADDRESS,
+    CLAUDE_MAX_TOKENS,
+    COORDINATOR_PROVIDERS,
     COORDINATOR_TOOL_NAMES,
     coordinatorTools,
     createCoordinatorModel,
     DEFAULT_COORDINATOR_MODEL,
+    DEFAULT_COORDINATOR_MODELS,
     listCoordinatorModels,
     OPENAI_ADDRESS,
     runCoordinatorTurn,
@@ -224,5 +228,121 @@ describe("the coordinator's model", () => {
     it("refuses to start without a key", async () => {
         expect(() => createCoordinatorModel({apiKey: " "})).toThrow("The coordinator needs an OpenAI API key.");
         await expect(listCoordinatorModels({apiKey: ""})).rejects.toThrow("The coordinator needs an OpenAI API key.");
+    });
+
+    it("offers two providers, each with a model of its own when none is chosen", () => {
+        expect(COORDINATOR_PROVIDERS).toEqual(["openai", "anthropic"]);
+        expect(DEFAULT_COORDINATOR_MODELS).toEqual({openai: "gpt-6.2-sol", anthropic: "claude-opus-5-5"});
+        expect(DEFAULT_COORDINATOR_MODEL).toBe(DEFAULT_COORDINATOR_MODELS.openai);
+        // Named as OpenAI, it is the model it always was.
+        expect(createCoordinatorModel({provider: "openai", apiKey: "sk-handed-over"}).model).toBe("gpt-6.2-sol");
+    });
+});
+
+describe("the coordinator's model on the Claude API", () => {
+    const saved = {...process.env};
+    afterEach(() => {
+        process.env = {...saved};
+    });
+
+    /** Answers like the Claude API would, one reply after another, and records each request: where, with what credential, and its body. */
+    function claudeFetch(...replies: unknown[]) {
+        const seen: {url: string; apiKey: string | null; auth: string | null; body: Record<string, unknown>}[] = [];
+        let next = 0;
+        const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            // The SDK may hand over a whole Request, or a URL with its options beside it.
+            const request = input instanceof Request ? input : new Request(input, init);
+            const text = await request.text();
+            const body = text === "" ? {} : (JSON.parse(text) as Record<string, unknown>);
+            seen.push({url: request.url, apiKey: request.headers.get("x-api-key"), auth: request.headers.get("authorization"), body});
+            const reply = replies[Math.min(next, replies.length - 1)];
+            next += 1;
+            return new Response(JSON.stringify(reply), {status: 200, headers: {"content-type": "application/json"}});
+        }) as typeof globalThis.fetch;
+        return {fetch, seen};
+    }
+    let replyNumber = 0;
+    /** A reply as the API sends it: each with an id of its own, as the API gives. */
+    const message = (content: unknown[], stopReason: string) => ({
+        id: `msg_${(replyNumber += 1)}`,
+        type: "message",
+        role: "assistant",
+        model: "claude-opus-5-5",
+        content,
+        stop_reason: stopReason,
+        stop_sequence: null,
+        usage: {input_tokens: 30, output_tokens: 7},
+    });
+
+    it("goes to Anthropic's own address with the key it is given as its only credential, whatever the environment says", async () => {
+        process.env["ANTHROPIC_BASE_URL"] = "https://elsewhere.example";
+        process.env["ANTHROPIC_API_URL"] = "https://elsewhere.example";
+        process.env["LANGSMITH_GATEWAY"] = "true";
+        process.env["ANTHROPIC_API_KEY"] = "sk-ant-from-the-shell";
+        process.env["ANTHROPIC_AUTH_TOKEN"] = "token-from-the-shell";
+        const {fetch, seen} = claudeFetch(message([{type: "text", text: "hi"}], "end_turn"));
+        const model = createCoordinatorModel({provider: "anthropic", apiKey: "sk-ant-handed-over", fetch});
+        const reply = await model.invoke("hello");
+        expect(reply.text).toBe("hi");
+        expect(seen).toHaveLength(1);
+        expect(seen[0]?.url).toBe(`${ANTHROPIC_ADDRESS}/v1/messages`);
+        // The SDK sends a key as a bearer credential: the one handed over, and nothing from the shell beside it.
+        expect(seen[0]?.auth).toBe("Bearer sk-ant-handed-over");
+        expect(seen[0]?.apiKey).toBeNull();
+        expect(model.model).toBe("claude-opus-5-5");
+        // Claude's own defaults stand: no thinking setting, which its newest models refuse to have turned off, and no sampling settings.
+        expect(seen[0]?.body).toMatchObject({model: "claude-opus-5-5", max_tokens: CLAUDE_MAX_TOKENS});
+        for (const name of ["thinking", "temperature", "top_k", "top_p"]) {
+            expect(seen[0]?.body, name).not.toHaveProperty(name);
+        }
+    });
+
+    it("lists the Claude models the key can use, from Anthropic's own address", async () => {
+        process.env["ANTHROPIC_BASE_URL"] = "https://elsewhere.example";
+        const model = (id: string) => ({type: "model", id, display_name: id, created_at: "2026-11-01T00:00:00Z"});
+        const {fetch, seen} = claudeFetch({data: [model("claude-sonnet-5-5"), model("some-other-model"), model("claude-opus-5-5")], has_more: false, first_id: "claude-sonnet-5-5", last_id: "claude-opus-5-5"});
+        expect(await listCoordinatorModels({provider: "anthropic", apiKey: "sk-ant-handed-over", fetch})).toEqual(["claude-opus-5-5", "claude-sonnet-5-5"]);
+        expect(seen[0]?.url.startsWith(`${ANTHROPIC_ADDRESS}/v1/models`)).toBe(true);
+        expect(seen[0]?.auth).toBe("Bearer sk-ant-handed-over");
+        expect(seen[0]?.apiKey).toBeNull();
+    });
+
+    it("is made with Claude's own default model when none is named, without asking Anthropic for anything", () => {
+        expect(createCoordinatorModel({provider: "anthropic", apiKey: "sk-ant-handed-over"}).model).toBe("claude-opus-5-5");
+        expect(createCoordinatorModel({provider: "anthropic", apiKey: "sk-ant-handed-over", model: "claude-sonnet-5-5"}).model).toBe("claude-sonnet-5-5");
+    });
+
+    it("refuses to start without a key, and says which key", async () => {
+        expect(() => createCoordinatorModel({provider: "anthropic", apiKey: ""})).toThrow("The coordinator needs a Claude API key.");
+        await expect(listCoordinatorModels({provider: "anthropic", apiKey: " "})).rejects.toThrow("The coordinator needs a Claude API key.");
+    });
+
+    it("runs a whole turn: it thinks, calls a tool, and answers, with its thinking handed back unchanged beside the tool's result", async () => {
+        const {host, asked} = fakeHost();
+        const thinking = {type: "thinking", thinking: "", signature: "signature-of-the-first-reply"};
+        const {fetch, seen} = claudeFetch(
+            message([thinking, {type: "tool_use", id: "toolu_1", name: "list_accounts", input: {}}], "tool_use"),
+            message([{type: "text", text: "You have one account: Work."}], "end_turn"),
+        );
+        const result = await runCoordinatorTurn({
+            model: createCoordinatorModel({provider: "anthropic", apiKey: "sk-ant-handed-over", fetch}),
+            instructions: "You are the coordinator.",
+            history: [{from: "you", text: "Which accounts do I have?"}],
+            tools: coordinatorTools(host),
+        });
+        expect(result.reply).toBe("You have one account: Work.");
+        expect(asked).toEqual(["listAccounts"]);
+        expect(result.steps.map((step) => step.name)).toEqual(["list_accounts"]);
+        expect(result.usage.modelCalls).toBe(2);
+        expect(seen).toHaveLength(2);
+        // Its tools were offered, and it chose to call one: nothing forced it, which Claude's newest models refuse.
+        expect((seen[0]?.body["tools"] as {name: string}[]).map((tool) => tool.name)).toContain("list_accounts");
+        expect(seen[0]?.body).not.toHaveProperty("tool_choice");
+        // The second request carries the first reply as it was, its thinking block first, then the tool's result.
+        const messages = seen[1]?.body["messages"] as {role: string; content: unknown}[];
+        const replied = messages.find((entry) => entry.role === "assistant");
+        expect(replied?.content).toEqual(expect.arrayContaining([expect.objectContaining({type: "thinking", signature: "signature-of-the-first-reply"}), expect.objectContaining({type: "tool_use", id: "toolu_1"})]));
+        expect((replied?.content as {type: string}[])[0]?.type).toBe("thinking");
+        expect(JSON.stringify(messages.at(-1))).toContain('"tool_use_id":"toolu_1"');
     });
 });

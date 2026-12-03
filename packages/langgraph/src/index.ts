@@ -49,7 +49,18 @@ export {
     type CoordinatorHost,
     type CoordinatorTurnEnd,
 } from "./coordinator/host.js";
-export {createCoordinatorModel, DEFAULT_COORDINATOR_MODEL, listCoordinatorModels, OPENAI_ADDRESS, type CoordinatorModelOptions} from "./coordinator/model.js";
+export {
+    ANTHROPIC_ADDRESS,
+    CLAUDE_MAX_TOKENS,
+    COORDINATOR_PROVIDERS,
+    createCoordinatorModel,
+    DEFAULT_COORDINATOR_MODEL,
+    DEFAULT_COORDINATOR_MODELS,
+    listCoordinatorModels,
+    OPENAI_ADDRESS,
+    type CoordinatorModelOptions,
+    type CoordinatorProvider,
+} from "./coordinator/model.js";
 export {ScriptedChatModel, type ScriptedReply, type ScriptStep} from "./coordinator/scripted.js";
 export {COORDINATOR_TOOL_NAMES, coordinatorTools} from "./coordinator/tools.js";
 export {
