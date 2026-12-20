@@ -1375,6 +1375,105 @@ The local grammars cover JavaScript, TypeScript, JSON, shell and Python. Unknown
 languages and actively streaming blocks use the same monospace layout. Supply
 `highlight` to extend language coverage.
 
+#### Custom code blocks
+
+Use `renderCodeBlock(block, defaultBlock)` to customize fenced and indented
+blocks, including those inside lists and quotes. Inline code stays inline.
+`Markdown`, `MarkdownProps` and `MarkdownCodeBlockContext` are available from
+both `@epsilon-asi/ui/markdown` and `@epsilon-asi/ui`.
+
+```tsx
+import { Markdown } from '@epsilon-asi/ui/markdown';
+
+const content = '~~~ts\nconst limit = 20\n~~~\n\n~~~note\nUse a positive limit.\n~~~';
+
+// Default rendering
+<Markdown content={content} />;
+
+// Replace one language and keep the configured CodeBlock everywhere else.
+<Markdown
+  content={content}
+  codeBlockProps={{ showLineNumbers: true }}
+  renderCodeBlock={(block, defaultBlock) =>
+    block.language === 'note' ? <aside>{block.code}</aside> : defaultBlock
+  }
+/>;
+```
+
+The supplied React node already has the library's highlighting, density,
+Wrap and Copy controls, plus any `codeBlockProps` overrides and `actions`.
+Return it unchanged, wrap it, replace it or return `null` to hide the block.
+The callback runs during render. Keep it pure and put hooks in a component
+defined outside the callback. Render untrusted code as text.
+
+```tsx
+import { useState, type ReactNode } from 'react';
+import { Markdown, type MarkdownCodeBlockContext } from '@epsilon-asi/ui/markdown';
+
+function Review({ block, busy, children }: {
+  block: MarkdownCodeBlockContext;
+  busy: boolean;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const [note, setNote] = useState('');
+  return (
+    <section>
+      {children}
+      <button type="button" disabled={busy || block.streaming}
+        aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? 'Hide note' : 'Annotate'}
+      </button>
+      {open && (
+        <label>
+          Note for {block.language ?? 'code'}
+          <textarea value={note} onChange={event => setNote(event.target.value)} />
+        </label>
+      )}
+    </section>
+  );
+}
+
+export function ReviewMessage({ text, streaming }: { text: string; streaming: boolean }) {
+  return (
+    <Markdown
+      content={text}
+      streaming={streaming}
+      codeBlockProps={{ defaultWrap: true }}
+      renderCodeBlock={(block, defaultBlock) => (
+        <Review key={block.key} block={block} busy={streaming}>
+          {defaultBlock}
+        </Review>
+      )}
+    />
+  );
+}
+```
+
+- **Identity.** `block.key` is an opaque string based on the opening line's
+  position in this document. Identical blocks have different keys. Appending
+  text, growing or closing a fence and ending the stream preserve the key and
+  the state of a consistent component tree. Edits before a block can shift or
+  reuse keys. Namespace stored state by message and fragment, and reset it when
+  replacing a document or reordering its contents.
+- **Code.** `block.code` is the same unhighlighted text passed to `CodeBlock`.
+  The Markdown parser normalizes CRLF and CR to LF, removes container markers
+  and structural indentation, and handles blank lines according to Markdown
+  rules. One final LF is removed if present. Other leading spaces, indentation,
+  internal blank lines, trailing spaces and extra fenced newlines remain.
+  For example, `"  a\n\nb\n\n"` becomes `"  a\n\nb\n"`. An empty fence gives `""`.
+- **Language.** `block.language` is the first whitespace-separated word of
+  the fence info, preserving case and unknown names. `TS file=example.ts`
+  gives `"TS"`. Unlabelled fences and indented code give `undefined`.
+- **Streaming.** `Markdown.streaming` describes the document. `block.streaming`
+  is true only for a growing code block at its end, including a bare opening
+  fence. Closing the fence makes it false even if more text is coming.
+  Indented code can continue across blank lines. Ending the stream makes all
+  blocks inactive, including unclosed fences. Use the document flag to keep
+  controls disabled for the whole message. `codeBlockProps.streaming` controls
+  highlighting independently. By default the last top-level fence defers
+  built-in highlighting until another block arrives or the stream ends.
+
 ### DiffView and OutputLog
 
 `DiffView` accepts a unified patch or an old/new text pair. Its file header

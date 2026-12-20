@@ -10,14 +10,28 @@ import { Divider } from '../Divider';
 import type { LinkRenderer } from '../../internal/links';
 import { styles, type SurfaceProps } from '../../internal/presentation';
 
+export interface MarkdownCodeBlockContext {
+  /** Document-local identity, stable across append-only updates. */
+  key: string;
+  /** Unhighlighted CodeBlock text, with one final newline removed if present. */
+  code: string;
+  /** First word of the fence info, preserving case. Absent for unlabelled blocks. */
+  language?: string;
+  /** True while this block can grow at the end of a streaming document. */
+  streaming: boolean;
+}
+
 export interface MarkdownProps extends Omit<SurfaceProps, 'content' | 'children'> {
   content: string;
+  /** Whether more Markdown may arrive, even after a code fence closes. */
   streaming?: boolean;
   renderLink?: LinkRenderer;
   onLinkClick?: (href: string, event: React.MouseEvent<HTMLAnchorElement>) => void;
   allowedProtocols?: readonly string[];
   renderImage?: (image: { src: string; alt: string; title?: string }) => React.ReactNode;
   codeBlockProps?: Omit<CodeBlockProps, 'code' | 'language'>;
+  /** Wrap or replace a fenced or indented block. Return a component to use hooks. */
+  renderCodeBlock?: (block: MarkdownCodeBlockContext, defaultBlock: React.ReactNode) => React.ReactNode;
   headingLevelOffset?: number;
 }
 const parser = new MarkdownIt({ html: false, linkify: true }).disable('replacements');
@@ -65,6 +79,7 @@ type Options = Pick<
   MarkdownProps,
   | 'renderLink'
   | 'renderImage'
+  | 'renderCodeBlock'
   | 'onLinkClick'
   | 'codeBlockProps'
   | 'headingLevelOffset'
@@ -72,7 +87,7 @@ type Options = Pick<
   | 'density'
 >;
 function nodes(tokens: Token[], options: Options) {
-  type Frame = { token: Token; children: React.ReactNode[] };
+  type Frame = { token: Token; key: number; children: React.ReactNode[] };
   const root: React.ReactNode[] = [],
     stack: Frame[] = [];
   const append = (node: React.ReactNode) => (stack.at(-1)?.children ?? root).push(node);
@@ -132,12 +147,13 @@ function nodes(tokens: Token[], options: Options) {
   }
   for (const [key, t] of tokens.entries()) {
     if (t.nesting === 1) {
-      stack.push({ token: t, children: [] });
+      // A list or quote can gain children while streaming. Its closing index moves.
+      stack.push({ token: t, key, children: [] });
       continue;
     }
     if (t.nesting === -1) {
       const f = stack.pop()!;
-      append(close(f.token, f.children, key));
+      append(close(f.token, f.children, f.key));
       continue;
     }
     switch (t.type) {
@@ -183,17 +199,31 @@ function nodes(tokens: Token[], options: Options) {
         append(<InlineCode key={key}>{t.content}</InlineCode>);
         break;
       case 'fence':
-      case 'code_block':
-        append(
+      case 'code_block': {
+        const code = t.content.replace(/\n$/, '');
+        const language = t.info.trim().split(/\s+/)[0];
+        const defaultBlock = (
           <CodeBlock
             key={key}
             density={options.density}
             {...options.codeBlockProps}
-            code={t.content.replace(/\n$/, '')}
-            language={t.info.trim().split(/\s+/)[0]}
+            code={code}
+            language={language}
           />
         );
+        if (!options.renderCodeBlock) {
+          append(defaultBlock);
+          break;
+        }
+        const block: MarkdownCodeBlockContext = {
+          key: t.meta.key,
+          code,
+          language: language || undefined,
+          streaming: t.meta.streaming
+        };
+        append(<React.Fragment key={block.key}>{options.renderCodeBlock(block, defaultBlock)}</React.Fragment>);
         break;
+      }
       case 'image': {
         const src = safeUrl(t.attrGet('src') ?? '', options.allowedProtocols ?? protocols);
         append(
@@ -209,6 +239,35 @@ function nodes(tokens: Token[], options: Options) {
   }
   return root;
 }
+
+interface CodePosition {
+  source: string;
+  starts: number[];
+  quoteDepth: number;
+}
+
+function canGrow(token: Token, { source, starts, quoteDepth }: CodePosition) {
+  const [start, end] = token.map!;
+  const rest = source.slice(starts[end] ?? source.length);
+  // Indented code can resume after blank lines in the same container.
+  // Its line map excludes these lines, including any quote prefixes.
+  if (token.type === 'code_block') {
+    if (/[^ \t\r\n>]/.test(rest)) return false;
+    if (!quoteDepth) return !rest.includes('>');
+    const prefix = '>'.repeat(quoteDepth);
+    const lines = rest.replace(/[ \t]/g, '').split(/\r\n?|\n/);
+    return lines.every((line, i) => line === prefix || (i === lines.length - 1 && !line));
+  }
+  // A fence can end implicitly at a container boundary.
+  if (/[^ \t]/.test(rest)) return false;
+
+  // markdown-it includes a closing marker in the line map but excludes it
+  // from the body. A real closer follows complete lines, even in a list/quote.
+  if (!source.trimEnd().endsWith(token.markup) || (token.content && !token.content.endsWith('\n'))) return true;
+  const bodyLines = token.content.match(/\n/g)?.length ?? 0;
+  return end - start !== bodyLines + 2;
+}
+
 const Block = React.memo(
   function Block({ tokens, options }: { tokens: Token[]; signature: string; options: Options }) {
     return <>{nodes(tokens, options)}</>;
@@ -220,6 +279,7 @@ export function Markdown({
   streaming,
   renderLink,
   renderImage,
+  renderCodeBlock,
   onLinkClick,
   allowedProtocols,
   codeBlockProps,
@@ -232,13 +292,23 @@ export function Markdown({
     () => ({
       renderLink,
       renderImage,
+      renderCodeBlock,
       onLinkClick,
       allowedProtocols,
       codeBlockProps,
       headingLevelOffset,
       density
     }),
-    [renderLink, renderImage, onLinkClick, allowedProtocols, codeBlockProps, headingLevelOffset, density]
+    [
+      renderLink,
+      renderImage,
+      renderCodeBlock,
+      onLinkClick,
+      allowedProtocols,
+      codeBlockProps,
+      headingLevelOffset,
+      density
+    ]
   );
   const tailOptions = React.useMemo(
     () => ({ ...options, codeBlockProps: { streaming: true, ...codeBlockProps } }),
@@ -258,9 +328,19 @@ export function Markdown({
     const prefix = append ? old.blocks.slice(0, -1) : [];
     const tail = content.slice(offset),
       starts = [offset];
-    for (let i = tail.indexOf('\n'); i >= 0; i = tail.indexOf('\n', i + 1)) starts.push(offset + i + 1);
+    for (const match of tail.matchAll(/\r\n?|\n/g)) starts.push(offset + match.index + match[0].length);
     const groups: Token[][] = [];
+    let quoteDepth = 0;
     for (const token of parser.parse(tail, { streaming })) {
+      if (token.tag === 'blockquote') quoteDepth += token.nesting;
+      if (token.type === 'fence' || token.type === 'code_block') {
+        // Maps are relative to the reparsed tail and omitted from the memo
+        // signature. Keep the absolute opening position and growth state in it.
+        token.meta = {
+          key: 'code-' + starts[token.map![0]],
+          streaming: Boolean(streaming && canGrow(token, { source: content, starts, quoteDepth }))
+        } satisfies Pick<MarkdownCodeBlockContext, 'key' | 'streaming'>;
+      }
       if (token.level === 0 && token.nesting >= 0) groups.push([]);
       groups[groups.length - 1].push(token);
     }
